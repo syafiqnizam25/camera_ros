@@ -10,6 +10,7 @@ endif()
 
 find_package(ament_cmake REQUIRED)
 find_package(PkgConfig REQUIRED)
+find_package(class_loader REQUIRED)
 
 # find dependencies
 set(PACKAGE_DEPENDENCIES
@@ -90,6 +91,10 @@ target_link_libraries(camera_component PUBLIC
 target_include_directories(camera_component PUBLIC ${libcamera_INCLUDE_DIRS})
 target_link_libraries(camera_component PUBLIC ${libcamera_LINK_LIBRARIES})
 target_link_libraries(camera_component PRIVATE utils param)
+
+add_executable(camera_combined src/CombinedNode.cpp)
+target_link_libraries(camera_combined PRIVATE rclcpp::rclcpp rclcpp_components::component
+  class_loader::class_loader ${CMAKE_DL_LIBS})
 
 ament_export_targets(camera_componentTargets HAS_LIBRARY_TARGET)
 ament_export_dependencies(${PACKAGE_DEPENDENCIES})

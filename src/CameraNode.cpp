@@ -1,5 +1,6 @@
 #include "ParameterHandler.hpp"
 #include "format_mapping.hpp"
+#include <opencv2/imgproc.hpp>
 #include "libcamera_version_utils.hpp"
 #include "pretty_print.hpp"
 #include <algorithm>
@@ -70,9 +71,26 @@ namespace rclcpp
 class NodeOptions;
 }
 
+extern "C" libcamera::CameraManager *libcamera_v4l2_camera_manager() __attribute__((weak));
+
 
 namespace camera
 {
+namespace
+{
+libcamera::CameraManager &selectCameraManager()
+{
+  if (libcamera_v4l2_camera_manager) {
+    auto *manager = libcamera_v4l2_camera_manager();
+    if (!manager)
+      throw std::runtime_error("shared V4L2 camera manager failed to start");
+    return *manager;
+  }
+  static libcamera::CameraManager manager;
+  return manager;
+}
+}
+
 class CameraNode : public rclcpp::Node
 {
 public:
@@ -81,7 +99,7 @@ public:
   ~CameraNode();
 
 private:
-  static libcamera::CameraManager camera_manager;
+  static libcamera::CameraManager &camera_manager;
   static std::mutex camera_manager_mutex;
   std::shared_ptr<libcamera::Camera> camera;
   static std::atomic<size_t> cameras_in_use;
@@ -105,6 +123,7 @@ private:
   static const rclcpp::PublisherOptionsWithAllocator<std::allocator<void>> pubopts;
 
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr pub_image;
+  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr pub_image_rgb;
   rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr pub_image_compressed;
   rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr pub_ci;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr pub_diagnostics;
@@ -191,7 +210,7 @@ private:
 #endif
 };
 
-libcamera::CameraManager CameraNode::camera_manager = {};
+libcamera::CameraManager &CameraNode::camera_manager = selectCameraManager();
 std::atomic<size_t> CameraNode::cameras_in_use = 0;
 std::mutex camera::CameraNode::camera_manager_mutex;
 
@@ -402,6 +421,7 @@ CameraNode::CameraNode(const rclcpp::NodeOptions &options)
 
   // publisher for raw and compressed image
   pub_image = this->create_publisher<sensor_msgs::msg::Image>("~/image_raw", 1, pubopts);
+  pub_image_rgb = this->create_publisher<sensor_msgs::msg::Image>("~/image_rgb", 1, pubopts);
   pub_image_compressed =
     this->create_publisher<sensor_msgs::msg::CompressedImage>("~/image_raw/compressed", 1, pubopts);
   pub_ci = this->create_publisher<sensor_msgs::msg::CameraInfo>("~/camera_info", 1, pubopts);
@@ -411,7 +431,7 @@ CameraNode::CameraNode(const rclcpp::NodeOptions &options)
   // start camera manager and check for cameras
   {
     std::scoped_lock camera_manager_lk(camera_manager_mutex);
-    const int ec_start = camera_manager.start();
+    const int ec_start = libcamera_v4l2_camera_manager || cameras_in_use > 0 ? 0 : camera_manager.start();
     if (ec_start < 0)
       throw std::runtime_error("failed to start camera manager: " + std::string(std::strerror(-ec_start)));
     if (camera_manager.cameras().empty())
@@ -829,7 +849,7 @@ CameraNode::~CameraNode()
 
   std::scoped_lock lk(camera_manager_mutex);
   cameras_in_use--;
-  if (cameras_in_use == 0) {
+  if (cameras_in_use == 0 && !libcamera_v4l2_camera_manager) {
     camera_manager.stop();
   }
 }
@@ -975,15 +995,24 @@ CameraNode::process(libcamera::Request *const request)
 
       if (format_type(cfg.pixelFormat) == FormatType::RAW) {
         // raw uncompressed image
-        assert(buffer_info[buffer].size == bytesused);
+        const size_t minimum_payload = static_cast<size_t>(
+          static_cast<double>(cfg.stride) * cfg.size.height *
+          sensor_msgs::image_encodings::getHeightScaling(get_ros_encoding(cfg.pixelFormat)));
+        if (bytesused == 0 || bytesused > buffer_info[buffer].size || bytesused < minimum_payload) {
+          RCLCPP_ERROR_STREAM(get_logger(), "invalid uncompressed frame payload: " << bytesused
+                              << " bytes, allocation " << buffer_info[buffer].size
+                              << ", expected at least " << minimum_payload);
+          frame_valid = false;
+        }
         msg_img->header = hdr;
         msg_img->width = cfg.size.width;
         msg_img->height = cfg.size.height;
         msg_img->step = cfg.stride;
         msg_img->encoding = get_ros_encoding(cfg.pixelFormat);
         msg_img->is_bigendian = (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__);
-        msg_img->data.resize(buffer_info[buffer].size);
-        memcpy(msg_img->data.data(), buffer_info[buffer].data, buffer_info[buffer].size);
+        msg_img->data.resize(frame_valid ? bytesused : 0);
+        if (frame_valid)
+          memcpy(msg_img->data.data(), buffer_info[buffer].data, bytesused);
 
         // compress to jpeg
         if (pub_image_compressed->get_subscription_count()) {
@@ -1035,6 +1064,28 @@ CameraNode::process(libcamera::Request *const request)
       }
 
       if (frame_valid) {
+        if (format_type(cfg.pixelFormat) == FormatType::RAW && pub_image_rgb->get_subscription_count()) {
+          try {
+            if (cfg.pixelFormat == libcamera::formats::NV12) {
+              cv::Mat source(cfg.size.height * 3 / 2, cfg.size.width, CV_8UC1,
+                             msg_img->data.data(), cfg.stride);
+              cv::Mat rgb;
+              cv::cvtColor(source, rgb, cv::COLOR_YUV2RGB_NV12);
+              pub_image_rgb->publish(*cv_bridge::CvImage(hdr, "rgb8", rgb).toImageMsg());
+            }
+            else {
+              pub_image_rgb->publish(*cv_bridge::toCvCopy(*msg_img, "rgb8")->toImageMsg());
+            }
+          }
+          catch (const cv_bridge::Exception &error) {
+            RCLCPP_ERROR_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
+                                       "RGB preview conversion failed: " << error.what());
+          }
+          catch (const cv::Exception &error) {
+            RCLCPP_ERROR_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
+                                       "RGB preview conversion failed: " << error.what());
+          }
+        }
         pub_image->publish(std::move(msg_img));
         pub_image_compressed->publish(std::move(msg_img_compressed));
 
