@@ -53,21 +53,9 @@ int main(int argc, char **argv)
     if (mode && !d457PairOnly && !camerasOnly && std::string(mode) != "all")
       throw std::runtime_error("CAMERA_COMBINED_MODE must be 'all', 'd457-pair', or 'cameras-only'");
 
-    std::optional<rclcpp_components::NodeInstanceWrapper> raw;
-    std::optional<rclcpp_components::NodeInstanceWrapper> raw2;
     std::optional<rclcpp_components::NodeInstanceWrapper> yuv;
     std::optional<rclcpp_components::NodeInstanceWrapper> yuv2;
     if (!d457PairOnly) {
-      raw.emplace(camera_factory->create_node_instance(options("ar0234", "/raw", {
-        "camera:=ar0234:\\_SB_.PC00.DES0.CH00.SER0.CAM0", "format:=NV12",
-        "width:=1920", "height:=1200"})));
-      executor.add_node(raw->get_node_base_interface());
-
-      raw2.emplace(camera_factory->create_node_instance(options("ar0234_1", "/raw", {
-        "camera:=ar0234:\\_SB_.PC00.DES0.CH01.SER1.CAM1", "format:=NV12",
-        "width:=1920", "height:=1200"})));
-      executor.add_node(raw2->get_node_base_interface());
-
       yuv.emplace(camera_factory->create_node_instance(options("isx031", "/yuv", {
         "camera:=\\_SB_.PC00.DES0.CH02.SER2.CAM2", "format:=UYVY",
         "width:=1920", "height:=1536"})));
@@ -98,8 +86,8 @@ int main(int argc, char **argv)
     }
     std::cout << (d457PairOnly
       ? "Combined ROS capture: both D457 modules using one camera manager"
-      : camerasOnly ? "Combined ROS capture: both AR0234s and both ISX031s using one camera manager"
-                    : "Combined ROS capture: both AR0234s, both ISX031s and both D457 modules using one camera manager")
+      : camerasOnly ? "Combined ROS capture: both ISX031s using one camera manager"
+                    : "Combined ROS capture: both ISX031s and both D457 modules using one camera manager")
       << std::endl;
     executor.spin();
     executor.cancel();
@@ -111,10 +99,6 @@ int main(int argc, char **argv)
       executor.remove_node(yuv2->get_node_base_interface());
     if (yuv)
       executor.remove_node(yuv->get_node_base_interface());
-    if (raw2)
-      executor.remove_node(raw2->get_node_base_interface());
-    if (raw)
-      executor.remove_node(raw->get_node_base_interface());
     depth.reset();
     depth2.reset();
     std::vector<std::thread> cameraStopThreads;
@@ -124,8 +108,6 @@ int main(int argc, char **argv)
           instance.reset();
         });
     };
-    stopCameraNode(raw);
-    stopCameraNode(raw2);
     stopCameraNode(yuv);
     stopCameraNode(yuv2);
     for (std::thread &thread : cameraStopThreads)
