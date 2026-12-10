@@ -109,7 +109,10 @@ private:
   std::vector<std::thread> request_threads;
   std::unordered_map<const libcamera::Request *, std::mutex> request_mutexes;
   std::unordered_map<const libcamera::Request *, std::condition_variable> request_condvars;
+  std::unordered_map<const libcamera::Request *, bool> request_ready;
   std::atomic<bool> running;
+  bool camera_acquired = false;
+  bool camera_started = false;
 
   struct buffer_info_t
   {
@@ -438,7 +441,13 @@ CameraNode::CameraNode(const rclcpp::NodeOptions &options)
       throw std::runtime_error("no cameras available");
   }
 
-  setupCamera();
+  try {
+    setupCamera();
+  }
+  catch (...) {
+    stopCamera();
+    throw;
+  }
   cameras_in_use++;
 
   camera_manager.cameraAdded.connect(this, &CameraNode::onCameraAdded);
@@ -505,6 +514,7 @@ CameraNode::acquireCamera()
   default:
     throw std::runtime_error("failed to acquire camera: unknown status");
   }
+  camera_acquired = true;
 
   camera->disconnected.connect(this, &CameraNode::onDisconnect);
 }
@@ -753,6 +763,9 @@ CameraNode::setupCamera()
     // create mutexes in-place
     request_mutexes[request.get()];
     request_condvars[request.get()];
+    request_ready.emplace(request.get(), false);
+  }
+  for (const auto &request : requests) {
     request_threads.emplace_back(&CameraNode::process, this, request.get());
   }
 
@@ -771,6 +784,7 @@ CameraNode::setupCamera()
   default:
     throw std::runtime_error("failed to start camera: unknown status");
   }
+  camera_started = true;
 
   // queue all requests
   for (std::unique_ptr<libcamera::Request> &request : requests) {
@@ -783,7 +797,7 @@ CameraNode::setupCamera()
 void
 CameraNode::stopCamera()
 {
-  if (!camera)
+  if (!camera || !camera_acquired)
     return;
 
   camera->disconnected.disconnect(this, &CameraNode::onDisconnect);
@@ -804,18 +818,22 @@ CameraNode::stopCamera()
   request_threads.clear();
 
   // stop camera (fails if the camera has been disconnected)
-  if (camera->stop() && !camera_disconnected) {
+  if (camera_started && camera->stop() && !camera_disconnected) {
     RCLCPP_ERROR_STREAM(get_logger(), "failed to stop camera");
   }
+  camera_started = false;
   // requests reference the buffers and must be destroyed before them
   requests.clear();
-  const int ec_alloc_free = allocator->free(stream);
-  if (ec_alloc_free < 0 && !camera_disconnected) {
-    RCLCPP_ERROR_STREAM(get_logger(), "failed to free buffers: " << std::strerror(-ec_alloc_free));
+  if (allocator) {
+    const int ec_alloc_free = allocator->free(stream);
+    if (ec_alloc_free < 0 && !camera_disconnected) {
+      RCLCPP_ERROR_STREAM(get_logger(), "failed to free buffers: " << std::strerror(-ec_alloc_free));
+    }
+    allocator.reset();
   }
-  allocator.reset();
   request_mutexes.clear();
   request_condvars.clear();
+  request_ready.clear();
   if (!camera_disconnected) {
     switch (camera->release()) {
     case 0:
@@ -828,6 +846,7 @@ CameraNode::stopCamera()
       RCLCPP_ERROR_STREAM(get_logger(), "failed to release camera: unknown status");
     }
   }
+  camera_acquired = false;
   camera.reset();
   for (const auto &e : buffer_info)
     if (munmap(e.second.data, e.second.size) == -1)
@@ -912,6 +931,7 @@ void
 CameraNode::requestComplete(libcamera::Request *const request)
 {
   std::unique_lock lk(request_mutexes.at(request));
+  request_ready.at(request) = true;
   request_condvars.at(request).notify_one();
 }
 
@@ -921,14 +941,15 @@ CameraNode::process(libcamera::Request *const request)
   while (true) {
     // block until request is available
     std::unique_lock lk(request_mutexes.at(request));
-    request_condvars.at(request).wait_for(lk, std::chrono::milliseconds(100));
+    if (!request_condvars.at(request).wait_for(lk, std::chrono::milliseconds(100),
+          [&] { return !running || request_ready.at(request); }))
+      continue;
 
     if (!running)
       return;
 
-    // woken up without a completed request
-    if (request->status() == libcamera::Request::RequestPending)
-      continue;
+    request_ready.at(request) = false;
+    lk.unlock();
 
     // prepare message header
     std_msgs::msg::Header hdr;
@@ -1115,6 +1136,10 @@ CameraNode::process(libcamera::Request *const request)
       RCLCPP_DEBUG_STREAM(get_logger(), "applied control '" << name << "': " << (value.isNone() ? "NONE" : value.toString()));
     }
 
+    if (!parameter_handler.sync_control_values(request->controls())) {
+      RCLCPP_WARN_STREAM(get_logger(), "Failed to synchronise control values of queued request!");
+    }
+
     if (const int ret = camera->queueRequest(request); ret < 0) {
       RCLCPP_WARN_STREAM(get_logger(), "failed to queue request (" << request->toString() << "): " << strerror(-ret));
       if (ret == -ENODEV || ret == -EACCES) {
@@ -1123,9 +1148,6 @@ CameraNode::process(libcamera::Request *const request)
       }
     }
 
-    if (!parameter_handler.sync_control_values(request->controls())) {
-      RCLCPP_WARN_STREAM(get_logger(), "Failed to synchronise control values of queued request!");
-    }
   }
 }
 

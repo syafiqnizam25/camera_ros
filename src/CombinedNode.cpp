@@ -2,10 +2,12 @@
 #include <dlfcn.h>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_components/node_factory.hpp>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -45,36 +47,89 @@ int main(int argc, char **argv)
     auto camera_factory = factory(camera_loader);
     auto realsense_factory = factory(realsense_loader);
     rclcpp::executors::MultiThreadedExecutor executor;
+    const char *mode = std::getenv("CAMERA_COMBINED_MODE");
+    const bool d457PairOnly = mode && std::string(mode) == "d457-pair";
+    const bool camerasOnly = mode && std::string(mode) == "cameras-only";
+    if (mode && !d457PairOnly && !camerasOnly && std::string(mode) != "all")
+      throw std::runtime_error("CAMERA_COMBINED_MODE must be 'all', 'd457-pair', or 'cameras-only'");
 
-    auto raw = camera_factory->create_node_instance(options("ar0234", "/raw", {
-      "camera:=ar0234:\\_SB_.PC00.DES0.CH00.SER0.CAM0", "format:=NV12",
-      "width:=1920", "height:=1200"}));
-    executor.add_node(raw.get_node_base_interface());
+    std::optional<rclcpp_components::NodeInstanceWrapper> raw;
+    std::optional<rclcpp_components::NodeInstanceWrapper> raw2;
+    std::optional<rclcpp_components::NodeInstanceWrapper> yuv;
+    std::optional<rclcpp_components::NodeInstanceWrapper> yuv2;
+    if (!d457PairOnly) {
+      raw.emplace(camera_factory->create_node_instance(options("ar0234", "/raw", {
+        "camera:=ar0234:\\_SB_.PC00.DES0.CH00.SER0.CAM0", "format:=NV12",
+        "width:=1920", "height:=1200"})));
+      executor.add_node(raw->get_node_base_interface());
 
-    auto yuv = camera_factory->create_node_instance(options("isx031", "/yuv", {
-      "camera:=\\_SB_.PC00.DES0.CH02.SER2.CAM2", "format:=UYVY",
-      "width:=1920", "height:=1536"}));
-    executor.add_node(yuv.get_node_base_interface());
+      raw2.emplace(camera_factory->create_node_instance(options("ar0234_1", "/raw", {
+        "camera:=ar0234:\\_SB_.PC00.DES0.CH01.SER1.CAM1", "format:=NV12",
+        "width:=1920", "height:=1200"})));
+      executor.add_node(raw2->get_node_base_interface());
 
-    auto depth = realsense_factory->create_node_instance(options("d457_0", "/camera", {
-      "camera_name:=d457_0", "serial_no:=_261122301254", "enable_color:=true",
-      "enable_depth:=true", "enable_infra1:=false", "enable_infra2:=false",
-      "enable_gyro:=false", "enable_accel:=false", "depth_module.depth_profile:=1280x720x30",
-      "rgb_camera.color_profile:=1280x800x30", "pointcloud.enable:=true"}));
-    executor.add_node(depth.get_node_base_interface());
+      yuv.emplace(camera_factory->create_node_instance(options("isx031", "/yuv", {
+        "camera:=\\_SB_.PC00.DES0.CH02.SER2.CAM2", "format:=UYVY",
+        "width:=1920", "height:=1536"})));
+      executor.add_node(yuv->get_node_base_interface());
 
-    auto depth2 = realsense_factory->create_node_instance(options("d457_1", "/camera", {
-      "camera_name:=d457_1", "serial_no:=_254922306503", "enable_color:=true",
-      "enable_depth:=true", "enable_infra1:=false", "enable_infra2:=false",
-      "enable_gyro:=false", "enable_accel:=false", "depth_module.depth_profile:=1280x720x30",
-      "rgb_camera.color_profile:=1280x800x30", "pointcloud.enable:=true"}));
-    executor.add_node(depth2.get_node_base_interface());
-    std::cout << "Combined ROS capture: AR0234 + ISX031 + both D457 modules using one camera manager" << std::endl;
+      yuv2.emplace(camera_factory->create_node_instance(options("isx031_1", "/yuv", {
+        "camera:=\\_SB_.PC00.DES0.CH03.SER3.CAM3", "format:=UYVY",
+        "width:=1920", "height:=1536"})));
+      executor.add_node(yuv2->get_node_base_interface());
+    }
+
+    std::optional<rclcpp_components::NodeInstanceWrapper> depth2;
+    std::optional<rclcpp_components::NodeInstanceWrapper> depth;
+    if (!camerasOnly) {
+      depth2.emplace(realsense_factory->create_node_instance(options("d457_1", "/camera", {
+        "camera_name:=d457_1", "serial_no:=_254922306503", "enable_color:=true",
+        "enable_depth:=true", "enable_infra1:=false", "enable_infra2:=false",
+        "enable_gyro:=false", "enable_accel:=false", "depth_module.depth_profile:=1280x720x30",
+        "rgb_camera.color_profile:=1280x800x30", "pointcloud.enable:=true"})));
+      executor.add_node(depth2->get_node_base_interface());
+
+      depth.emplace(realsense_factory->create_node_instance(options("d457_0", "/camera", {
+        "camera_name:=d457_0", "serial_no:=_261122301254", "enable_color:=true",
+        "enable_depth:=true", "enable_infra1:=false", "enable_infra2:=false",
+        "enable_gyro:=false", "enable_accel:=false", "depth_module.depth_profile:=1280x720x30",
+        "rgb_camera.color_profile:=1280x800x30", "pointcloud.enable:=true"})));
+      executor.add_node(depth->get_node_base_interface());
+    }
+    std::cout << (d457PairOnly
+      ? "Combined ROS capture: both D457 modules using one camera manager"
+      : camerasOnly ? "Combined ROS capture: both AR0234s and both ISX031s using one camera manager"
+                    : "Combined ROS capture: both AR0234s, both ISX031s and both D457 modules using one camera manager")
+      << std::endl;
     executor.spin();
-    executor.remove_node(depth2.get_node_base_interface());
-    executor.remove_node(depth.get_node_base_interface());
-    executor.remove_node(yuv.get_node_base_interface());
-    executor.remove_node(raw.get_node_base_interface());
+    executor.cancel();
+    if (depth)
+      executor.remove_node(depth->get_node_base_interface());
+    if (depth2)
+      executor.remove_node(depth2->get_node_base_interface());
+    if (yuv2)
+      executor.remove_node(yuv2->get_node_base_interface());
+    if (yuv)
+      executor.remove_node(yuv->get_node_base_interface());
+    if (raw2)
+      executor.remove_node(raw2->get_node_base_interface());
+    if (raw)
+      executor.remove_node(raw->get_node_base_interface());
+    depth.reset();
+    depth2.reset();
+    std::vector<std::thread> cameraStopThreads;
+    auto stopCameraNode = [&cameraStopThreads](auto &node) {
+      if (node)
+        cameraStopThreads.emplace_back([instance = std::move(node)]() mutable {
+          instance.reset();
+        });
+    };
+    stopCameraNode(raw);
+    stopCameraNode(raw2);
+    stopCameraNode(yuv);
+    stopCameraNode(yuv2);
+    for (std::thread &thread : cameraStopThreads)
+      thread.join();
   }
   catch (const std::exception &error) {
     std::cerr << "Combined capture failed: " << error.what() << std::endl;
